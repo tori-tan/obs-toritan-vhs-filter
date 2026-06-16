@@ -1,0 +1,233 @@
+/*
+ * VHS Filter for OBS - shader
+ * Two techniques:
+ *   PreProcess  : horizontal resolution degrade + chroma bleed   (Pass 1)
+ *   MainProcess : jitter, noise, scanlines, tracking, color       (Pass 2)
+ *
+ * Implementation rules (see docs/SPECIFICATION.md 7.3):
+ *   - avoid `if`; gate effects with multiply / lerp / step
+ *   - pseudo-random noise via frac(sin(dot(...)))
+ *   - UV-centric processing
+ *
+ * Every "*_enable" uniform is fed as 0.0 / 1.0 from the CPU side.
+ */
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+uniform float2 uv_size;   /* render target size in pixels */
+uniform float elapsed;    /* seconds since filter creation */
+
+/* --- global --- */
+uniform float intensity;
+uniform float seed;
+
+/* --- resolution (Pass1) --- */
+uniform float resolution_enable;
+uniform float resolution_scale_x;
+uniform float blur_strength;
+
+/* --- chroma (Pass1) --- */
+uniform float chroma_enable;
+uniform float chroma_offset;
+uniform float chroma_blur;
+
+/* --- jitter (Pass2) --- */
+uniform float line_jitter_enable;
+uniform float line_jitter_strength;
+uniform float line_jitter_speed;
+uniform float frame_jitter_enable;
+uniform float frame_jitter_strength;
+uniform float frame_jitter_jump;
+
+/* --- noise (Pass2) --- */
+uniform float noise_enable;
+uniform float noise_amount;
+uniform float noise_speed;
+uniform float scanline_enable;
+uniform float scanline_strength;
+uniform float scanline_size;
+
+/* --- vhs specific (Pass2) --- */
+uniform float tracking_enable;
+uniform float tracking_noise_strength;
+uniform float tracking_height;
+uniform float glitch_enable;
+uniform float glitch_probability;
+uniform float glitch_strength;
+
+/* --- color (Pass2) --- */
+uniform float color_enable;
+uniform float brightness;
+uniform float contrast;
+uniform float saturation;
+
+sampler_state textureSampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut v)
+{
+	VertInOut o;
+	o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+	o.uv  = v.uv;
+	return o;
+}
+
+/* pseudo-random in [0,1), perturbed by the global seed */
+float rand(float2 co)
+{
+	return frac(sin(dot(co + seed, float2(12.9898, 78.233))) * 43758.5453);
+}
+
+float3 sampleAt(float2 uv, float dx)
+{
+	return image.Sample(textureSampler, float2(uv.x + dx, uv.y)).rgb;
+}
+
+/* 5-tap horizontal blur, radius in normalized U */
+float3 blurH(float2 uv, float radius)
+{
+	float3 c = image.Sample(textureSampler, uv).rgb * 0.40;
+	c += sampleAt(uv, -radius)       * 0.24;
+	c += sampleAt(uv,  radius)       * 0.24;
+	c += sampleAt(uv, -radius * 2.0) * 0.06;
+	c += sampleAt(uv,  radius * 2.0) * 0.06;
+	return c;
+}
+
+/* ============================ Pass 1 ============================ */
+float4 PSPreProcess(VertInOut v) : TARGET
+{
+	float gateRes = resolution_enable * intensity;
+
+	/* horizontal resolution degrade: quantize U into fewer columns */
+	float scale    = lerp(1.0, resolution_scale_x, gateRes);
+	float cols     = max(1.0, uv_size.x * scale);
+	float qx       = (floor(v.uv.x * cols) + 0.5) / cols;
+	float colWidth = 1.0 / cols;
+
+	float3 base    = image.Sample(textureSampler, float2(qx, v.uv.y)).rgb;
+	float3 blurred = blurH(float2(qx, v.uv.y), colWidth);
+	float3 sharp   = lerp(base, blurred, blur_strength * gateRes);
+
+	/* chroma bleed: take luma from the sharp pixel, chroma from an
+	   offset + blurred neighbour, recombine via YIQ */
+	float gateChroma = chroma_enable * intensity;
+	float coff       = chroma_offset * 0.03 * gateChroma;
+	float2 cUV       = float2(qx - coff, v.uv.y);
+	/* chroma_blur 0 => radius 0 (no blur at all); >0 keeps the original curve.
+	   step() gates the radius so blur fully switches off at exactly 0. */
+	float cRadius    = colWidth * (1.0 + chroma_blur * 6.0) * step(0.0001, chroma_blur);
+	float3 chromaSrc = blurH(cUV, cRadius);
+
+	float Y  = dot(sharp,     float3(0.299,  0.587,  0.114));
+	float I  = dot(chromaSrc, float3(0.596, -0.274, -0.322));
+	float Q  = dot(chromaSrc, float3(0.211, -0.523,  0.312));
+
+	float3 bled;
+	bled.r = Y + 0.956 * I + 0.621 * Q;
+	bled.g = Y - 0.272 * I - 0.647 * Q;
+	bled.b = Y - 1.106 * I + 1.703 * Q;
+
+	/* enable + global intensity blend back to the un-bled pixel
+	   (intensity 0 => exact passthrough) */
+	float3 outRGB = lerp(sharp, bled, chroma_enable * intensity);
+	return float4(saturate(outRGB), 1.0);
+}
+
+/* ============================ Pass 2 ============================ */
+float4 PSMainProcess(VertInOut v) : TARGET
+{
+	float2 uv = v.uv;
+
+	/* whole-frame jitter: constant subtle wobble + occasional large jolt */
+	float fjGate = frame_jitter_enable * intensity;
+
+	/* base subtle wobble (fast, small) */
+	float ft = floor(elapsed * 15.0);
+	float2 fj;
+	fj.x = (rand(float2(ft, 1.0)) - 0.5) * 0.015;
+	fj.y = (rand(float2(ft, 2.0)) - 0.5) * 0.015;
+
+	/* occasional large jolt (slower timescale, probability from frame_jitter_jump);
+	   emphasises vertical roll, the classic VHS tracking jump */
+	float jt     = floor(elapsed * 5.0);
+	float jumpOn = step(1.0 - frame_jitter_jump * 0.3, rand(float2(jt, 3.0)));
+	fj.x += (rand(float2(jt, 4.0)) - 0.5) * 0.06 * jumpOn;
+	fj.y += (rand(float2(jt, 5.0)) - 0.5) * 0.10 * jumpOn;
+
+	uv += fj * frame_jitter_strength * fjGate;
+
+	/* per-row line jitter */
+	float ljGate = line_jitter_enable * intensity;
+	float row    = floor(v.uv.y * uv_size.y);
+	float ln     = rand(float2(row, floor(elapsed * line_jitter_speed * 10.0)));
+	uv.x += (ln - 0.5) * 0.05 * line_jitter_strength * ljGate;
+
+	/* occasional glitch: large horizontal block displacement */
+	float gGate     = glitch_enable * intensity;
+	float band      = floor(v.uv.y * 24.0);
+	float gt        = floor(elapsed * 12.0);
+	/* glitch_probability is scaled by 0.5: slider 1.0 == the old 0.5 rate,
+	   so the whole range is gentler */
+	float glitchOn  = step(1.0 - glitch_probability * 0.5, rand(float2(band, gt)));
+	float gshift    = (rand(float2(band, gt + 7.0)) - 0.5) * 0.3 * glitch_strength;
+	uv.x += gshift * glitchOn * gGate;
+
+	float3 col = image.Sample(textureSampler, uv).rgb;
+
+	/* random noise */
+	float nGate = noise_enable * intensity;
+	float n     = rand(uv * uv_size + floor(elapsed * noise_speed * 10.0));
+	col = lerp(col, col + (n - 0.5), noise_amount * nGate);
+
+	/* tracking noise band along the bottom */
+	float tGate  = tracking_enable * intensity;
+	float inBand = step(1.0 - tracking_height, v.uv.y);
+	float tn     = rand(float2(v.uv.y * uv_size.y, floor(elapsed * 30.0)));
+	float tear   = (rand(float2(floor(v.uv.y * uv_size.y), floor(elapsed * 20.0))) - 0.5) * 0.3;
+	float3 torn  = image.Sample(textureSampler, float2(uv.x + tear, uv.y)).rgb;
+	float3 bandCol = lerp(torn, float3(tn, tn, tn), 0.5);
+	col = lerp(col, bandCol, inBand * tracking_noise_strength * tGate);
+
+	/* scanlines; scanline_size sets the band thickness in pixels (period = 2*size) */
+	float sGate = scanline_enable * intensity;
+	float sSize = max(scanline_size, 0.1);
+	float scan  = 0.5 + 0.5 * sin(v.uv.y * uv_size.y * 3.14159265 / sSize);
+	col *= lerp(1.0, 1.0 - 0.6 * scan, scanline_strength * sGate);
+
+	/* color grade: brightness -> contrast -> saturation */
+	float3 cc = col + brightness;
+	cc = (cc - 0.5) * contrast + 0.5;
+	float luma = dot(cc, float3(0.299, 0.587, 0.114));
+	cc = lerp(float3(luma, luma, luma), cc, saturation);
+	col = lerp(col, cc, color_enable * intensity);
+
+	return float4(saturate(col), 1.0);
+}
+
+technique PreProcess
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSPreProcess(v);
+	}
+}
+
+technique MainProcess
+{
+	pass
+	{
+		vertex_shader = VSDefault(v);
+		pixel_shader  = PSMainProcess(v);
+	}
+}

@@ -1,0 +1,203 @@
+■ OBS VHSフィルタプラグイン 設計指示書
+1. 目的
+
+OBS Studio上で動作する単一フィルタ型VHS風リアルタイムエフェクトを実装する。
+ユーザーは1つのフィルタを追加するだけで、複数のVHS風処理を適用できる。
+
+2. 要求仕様（Functional Requirements）
+2.1 基本仕様
+OBSの「フィルタ」として動作すること
+単一フィルタで全機能を提供すること
+GPUベースのリアルタイム処理であること
+2.2 エフェクト機能（個別ON/OFF可能）
+
+以下の機能をすべて含むこと：
+
+■ コア系
+解像度劣化（横方向）
+クロマブリード（色にじみ）
+■ 歪み系
+ラインジッター（行単位の横揺れ）
+フレームジッター（全体揺れ）
+■ ノイズ系
+ランダムノイズ
+スキャンライン
+VHSトラッキングノイズ（画面下部）
+2.3 設定仕様
+
+各エフェクトは以下のパラメータを持つ：
+
+enable : bool
+strength : float（0.0〜1.0）
+
+加えて、個別パラメータを持つ（後述）
+
+2.4 プリセット機能
+必須要件：
+プリセット選択機能
+プリセット適用で全パラメータを一括変更
+カスタム変更可能
+プリセット定義形式：
+{
+  "name": "preset_name",
+  "parameters": {
+    "param_name": value
+  }
+}
+3. 非機能要件（Non-Functional Requirements）
+3.1 パフォーマンス
+1080p/60fpsでリアルタイム動作
+GPU負荷を優先、CPU負荷は最小
+3.2 可用性
+OBS初心者でも扱えるUI
+インストール後すぐ使用可能
+3.3 拡張性
+新エフェクトの追加が容易な構造
+プリセット追加が容易
+4. アーキテクチャ設計
+4.1 構成
+VHSFilter
+ ├ ParameterManager
+ ├ PresetManager
+ ├ RenderPipeline
+ │   ├ Pass1 (PreProcess)
+ │   └ Pass2 (MainProcess)
+ └ Shader (HLSL/GLSL)
+4.2 責務分離
+ParameterManager
+UIとパラメータの同期
+デフォルト値管理
+PresetManager
+JSONロード
+プリセット適用
+カスタム状態管理
+RenderPipeline
+パス制御
+シェーダへの値バインド
+5. 描画処理設計
+5.1 パス構成
+Pass1（前処理）
+横解像度劣化
+クロマブリード
+Pass2（本処理）
+ラインジッター
+ノイズ
+スキャンライン
+トラッキングノイズ
+5.2 シェーダ仕様
+入力
+テクスチャ（元映像）
+時間（time）
+解像度（resolution）
+パラメータ群
+出力
+加工済み映像
+5.3 実装ルール
+分岐（if）は極力使用しない（lerpで代替）
+ノイズは疑似乱数関数 or テクスチャ
+UV操作中心で処理
+6. パラメータ定義
+6.1 グローバル
+名前	型	説明
+intensity	float	全体強度
+seed	float	ノイズシード
+6.2 解像度
+名前	型
+resolution_scale_x	float
+blur_strength	float
+6.3 クロマ
+名前	型
+chroma_offset	float
+chroma_blur	float
+6.4 ラインジッター
+名前	型
+line_jitter_strength	float
+line_jitter_speed	float
+6.5 フレームジッター
+名前	型
+frame_jitter_strength	float
+6.6 ノイズ
+名前	型
+noise_amount	float
+noise_speed	float
+6.7 VHS特有
+名前	型
+tracking_noise_strength	float
+tracking_height	float
+glitch_probability	float
+6.8 見た目
+名前	型
+brightness	float
+contrast	float
+saturation	float
+7. UI仕様
+7.1 UI構造
+[Preset]
+  └ Dropdown
+
+[Global]
+  ├ Intensity
+  └ Seed
+
+[Resolution]
+[Chroma]
+[Jitter]
+[Noise]
+[VHS Effects]
+[Color]
+7.2 UI要件
+セクションごとに折りたたみ可能
+enableチェックボックスを先頭に配置
+スライダーはリアルタイム反映
+8. プリセット定義
+必須プリセット
+1. Heisei VHS
+色にじみ強
+ノイズ弱
+SNS向け
+2. Real VHS
+ノイズ強
+解像度低
+再現重視
+3. Glitch
+ジッター強
+不安定
+4. Clean Retro
+軽め
+9. 開発ステップ（Claude Code用タスク分解）
+Step 1
+OBSフィルタプラグインの雛形作成
+Step 2
+シンプルなパススルーシェーダ実装
+Step 3
+クロマブリード実装
+Step 4
+横解像度劣化実装
+Step 5
+ラインジッター実装
+Step 6
+ノイズ実装
+Step 7
+トラッキングノイズ実装
+Step 8
+UIパラメータ接続
+Step 9
+プリセット機構実装
+Step 10
+最適化
+10. 制約事項
+OBS API（libobs）準拠
+Windows対応必須
+Shader Model 4.0以上想定
+外部依存は最小限
+11. 成果物
+プラグインバイナリ
+ソースコード
+プリセットJSON
+README（導入手順）
+12. 優先順位
+クロマブリード
+ラインジッター
+解像度劣化
+ノイズ
+UI/プリセット
